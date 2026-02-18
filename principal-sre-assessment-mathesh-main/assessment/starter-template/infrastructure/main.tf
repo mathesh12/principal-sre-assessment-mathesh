@@ -1,0 +1,474 @@
+# Main Terraform configuration
+# TODO: Complete this infrastructure setup
+
+terraform {
+  required_version = ">= 1.5.0"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
+
+  # TODO: Configure S3 backend for state
+  # backend "s3" {
+  #   bucket = "your-terraform-state-bucket"
+  #   key    = "principal-sre-assessment/terraform.tfstate"
+  #   region = "us-east-1"
+  #   # Optional: Enable DynamoDB for state locking
+  #   # dynamodb_table = "terraform-state-lock"
+  # }
+}
+
+provider "aws" {
+  region = var.aws_region
+
+  default_tags {
+    tags = {
+      Project     = "principal-sre-assessment"
+      Environment = var.environment
+      ManagedBy   = "Terraform"
+      # IMPORTANT: Candidate tag is required for cost tracking
+      # The budget only tracks costs for resources tagged with your candidate name
+      Candidate = var.candidate_name
+    }
+  }
+}
+
+# TODO: Create VPC and networking
+# - VPC with CIDR block
+# - Public and private subnets (multi-AZ)
+# - Internet Gateway
+# - NAT Gateway
+# - Route tables
+data "aws_availability_zones" "available" {
+  state = "available"
+}
+
+locals {
+  azs = slice(data.aws_availability_zones.available.names, 0, 2)
+}
+
+resource "aws_vpc" "main" {
+  cidr_block           = var.vpc_cidr
+  enable_dns_hostnames = true
+  enable_dns_support   = true
+
+  tags = {
+    Name = "${var.name_prefix}-vpc"
+  }
+}
+
+resource "aws_internet_gateway" "igw" {
+  vpc_id = aws_vpc.main.id
+
+  tags = {
+    Name = "${var.name_prefix}-igw"
+  }
+}
+
+# Public subnets (ALB + NAT)
+resource "aws_subnet" "public" {
+  count                   = 2
+  vpc_id                  = aws_vpc.main.id
+  cidr_block              = var.public_subnet_cidrs[count.index]
+  availability_zone       = local.azs[count.index]
+  map_public_ip_on_launch = true
+
+  tags = {
+    Name = "${var.name_prefix}-public-${count.index + 1}"
+    Tier = "public"
+  }
+}
+
+# Private subnets (EKS nodes / app / Redis)
+resource "aws_subnet" "private" {
+  count                   = 2
+  vpc_id                  = aws_vpc.main.id
+  cidr_block              = var.private_subnet_cidrs[count.index]
+  availability_zone       = local.azs[count.index]
+  map_public_ip_on_launch = false
+
+  tags = {
+    Name = "${var.name_prefix}-private-${count.index + 1}"
+    Tier = "private"
+  }
+}
+
+# NAT Gateway (one NAT for cost saving; prod best is 2 NAT - one per AZ)
+resource "aws_eip" "nat_eip" {
+  domain = "vpc"
+
+  tags = {
+    Name = "${var.name_prefix}-nat-eip"
+  }
+}
+
+resource "aws_nat_gateway" "nat" {
+  allocation_id = aws_eip.nat_eip.id
+  subnet_id     = aws_subnet.public[0].id
+
+  depends_on = [aws_internet_gateway.igw]
+
+  tags = {
+    Name = "${var.name_prefix}-nat"
+  }
+}
+
+# Route tables
+resource "aws_route_table" "public_rt" {
+  vpc_id = aws_vpc.main.id
+
+  tags = {
+    Name = "${var.name_prefix}-public-rt"
+  }
+}
+
+resource "aws_route" "public_internet" {
+  route_table_id         = aws_route_table.public_rt.id
+  destination_cidr_block = "0.0.0.0/0"
+  gateway_id             = aws_internet_gateway.igw.id
+}
+
+resource "aws_route_table_association" "public_assoc" {
+  count          = 2
+  subnet_id      = aws_subnet.public[count.index].id
+  route_table_id = aws_route_table.public_rt.id
+}
+
+resource "aws_route_table" "private_rt" {
+  vpc_id = aws_vpc.main.id
+
+  tags = {
+    Name = "${var.name_prefix}-private-rt"
+  }
+}
+
+resource "aws_route" "private_nat" {
+  route_table_id         = aws_route_table.private_rt.id
+  destination_cidr_block = "0.0.0.0/0"
+  nat_gateway_id         = aws_nat_gateway.nat.id
+}
+
+resource "aws_route_table_association" "private_assoc" {
+  count          = 2
+  subnet_id      = aws_subnet.private[count.index].id
+  route_table_id = aws_route_table.private_rt.id
+}
+
+
+
+
+
+
+# TODO: Create ECR repository for container images
+# resource "aws_ecr_repository" "app" {
+#   name                 = "${var.project_name}-app"
+#   image_tag_mutability = "MUTABLE"
+# 
+#   image_scanning_configuration {
+#     scan_on_push = true
+#   }
+# }
+
+resource "aws_ecr_repository" "app" {
+  name                 = "${var.name_prefix}-document-service"
+  image_tag_mutability = "MUTABLE"
+
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+
+  encryption_configuration {
+    encryption_type = "AES256"
+  }
+
+  tags = {
+    Name = "${var.name_prefix}-ecr"
+  }
+}
+
+# Keep last N images only (cost control)
+resource "aws_ecr_lifecycle_policy" "app" {
+  repository = aws_ecr_repository.app.name
+
+  policy = jsonencode({
+    rules = [
+      {
+        rulePriority = 1
+        description  = "Keep last 20 images"
+        selection = {
+          tagStatus   = "any"
+          countType   = "imageCountMoreThan"
+          countNumber = 20
+        }
+        action = {
+          type = "expire"
+        }
+      }
+    ]
+  })
+}
+
+
+
+# TODO: Create EKS cluster OR ECS cluster
+# Option A: EKS
+# - EKS cluster
+# - Node group(s) in private subnets
+# - IAM roles for service accounts
+
+############################
+# EKS CLUSTER + NODE GROUP #
+############################
+
+# EKS Cluster IAM Role
+resource "aws_iam_role" "eks_cluster_role" {
+  name = "${var.name_prefix}-eks-cluster-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [{
+      Effect    = "Allow",
+      Principal = { Service = "eks.amazonaws.com" },
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "eks_cluster_AmazonEKSClusterPolicy" {
+  role       = aws_iam_role.eks_cluster_role.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonEKSClusterPolicy"
+}
+
+resource "aws_iam_role_policy_attachment" "eks_cluster_AmazonEKSVPCResourceController" {
+  role       = aws_iam_role.eks_cluster_role.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonEKSVPCResourceController"
+}
+
+# EKS Node IAM Role
+resource "aws_iam_role" "eks_node_role" {
+  name = "${var.name_prefix}-eks-node-role"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17",
+    Statement = [{
+      Effect    = "Allow",
+      Principal = { Service = "ec2.amazonaws.com" },
+      Action    = "sts:AssumeRole"
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "eks_node_AmazonEKSWorkerNodePolicy" {
+  role       = aws_iam_role.eks_node_role.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy"
+}
+
+resource "aws_iam_role_policy_attachment" "eks_node_AmazonEKS_CNI_Policy" {
+  role       = aws_iam_role.eks_node_role.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy"
+}
+
+resource "aws_iam_role_policy_attachment" "eks_node_AmazonEC2ContainerRegistryReadOnly" {
+  role       = aws_iam_role.eks_node_role.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly"
+}
+
+# Optional but useful for troubleshooting: SSM access to nodes
+resource "aws_iam_role_policy_attachment" "eks_node_AmazonSSMManagedInstanceCore" {
+  role       = aws_iam_role.eks_node_role.name
+  policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
+}
+
+# Security Group for EKS (simple baseline)
+resource "aws_security_group" "eks_cluster_sg" {
+  name        = "${var.name_prefix}-eks-cluster-sg"
+  description = "EKS cluster security group"
+  vpc_id      = aws_vpc.main.id
+
+  # Allow outbound
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "${var.name_prefix}-eks-cluster-sg"
+  }
+}
+
+# EKS Cluster
+resource "aws_eks_cluster" "this" {
+  name     = "${var.name_prefix}-eks"
+  role_arn = aws_iam_role.eks_cluster_role.arn
+  version  = var.eks_version
+
+  vpc_config {
+    subnet_ids              = concat(aws_subnet.public[*].id, aws_subnet.private[*].id)
+    security_group_ids      = [aws_security_group.eks_cluster_sg.id]
+    endpoint_public_access  = true
+    endpoint_private_access = true
+  }
+
+  depends_on = [
+    aws_iam_role_policy_attachment.eks_cluster_AmazonEKSClusterPolicy,
+    aws_iam_role_policy_attachment.eks_cluster_AmazonEKSVPCResourceController
+  ]
+
+  tags = {
+    Name = "${var.name_prefix}-eks"
+  }
+}
+
+# Managed Node Group (PRIVATE subnets)
+resource "aws_eks_node_group" "default" {
+  cluster_name    = aws_eks_cluster.this.name
+  node_group_name = "${var.name_prefix}-ng"
+  node_role_arn   = aws_iam_role.eks_node_role.arn
+  subnet_ids      = aws_subnet.private[*].id
+
+  scaling_config {
+    desired_size = var.eks_node_desired
+    min_size     = var.eks_node_min
+    max_size     = var.eks_node_max
+  }
+
+  instance_types = [var.eks_node_instance_type]
+  capacity_type  = "ON_DEMAND"
+
+  update_config {
+    max_unavailable = 1
+  }
+
+  depends_on = [
+    aws_iam_role_policy_attachment.eks_node_AmazonEKSWorkerNodePolicy,
+    aws_iam_role_policy_attachment.eks_node_AmazonEKS_CNI_Policy,
+    aws_iam_role_policy_attachment.eks_node_AmazonEC2ContainerRegistryReadOnly
+  ]
+
+  tags = {
+    Name = "${var.name_prefix}-nodegroup"
+  }
+}
+
+#dynamodb table for state locking 
+
+resource "aws_dynamodb_table" "documents" {
+  name         = "${var.name_prefix}-documents"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "id"
+
+  attribute {
+    name = "id"
+    type = "S"
+  }
+
+  point_in_time_recovery {
+    enabled = true
+  }
+
+  tags = {
+    Name = "${var.name_prefix}-documents"
+  }
+}
+
+output "dynamodb_table_name" {
+  value = aws_dynamodb_table.documents.name
+}
+
+
+#ElastiCache Redis
+# Security group allowing Redis only from EKS nodes (inside VPC)
+resource "aws_security_group" "redis_sg" {
+  name        = "${var.name_prefix}-redis-sg"
+  description = "Allow Redis from within VPC (EKS nodes)"
+  vpc_id      = aws_vpc.main.id
+
+  ingress {
+    from_port   = 6379
+    to_port     = 6379
+    protocol    = "tcp"
+    cidr_blocks = [aws_vpc.main.cidr_block]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "${var.name_prefix}-redis-sg"
+  }
+}
+
+resource "aws_elasticache_subnet_group" "redis" {
+  name       = "${var.name_prefix}-redis-subnets"
+  subnet_ids = aws_subnet.private[*].id
+}
+
+resource "aws_elasticache_replication_group" "redis" {
+  replication_group_id       = "${var.name_prefix}-redis"
+  description                = "Redis cache for document service"
+  engine                     = "redis"
+  engine_version             = "7.1"
+  node_type                  = var.redis_node_type
+  port                       = 6379
+  parameter_group_name       = "default.redis7"
+  subnet_group_name          = aws_elasticache_subnet_group.redis.name
+  security_group_ids         = [aws_security_group.redis_sg.id]
+
+  automatic_failover_enabled = true
+  multi_az_enabled           = true
+
+  num_cache_clusters         = 2
+
+  tags = {
+    Name = "${var.name_prefix}-redis"
+  }
+}
+
+output "redis_primary_endpoint" {
+  value = aws_elasticache_replication_group.redis.primary_endpoint_address
+}
+
+
+# Option B: ECS Fargate
+# - ECS cluster
+# - Fargate task definition
+# - ECS service
+
+# TODO: Create Application Load Balancer]
+# - ALB in public subnets
+# - Target group
+# - Listener
+# - Security groups
+
+
+
+
+
+# TODO: Create IAM roles
+# - EKS node group role / ECS task role
+# - Application service account role
+# - CI/CD role
+
+# TODO: Create CloudWatch resources
+# - Log groups
+# - Custom metrics (optional)
+# - Dashboards
+# - Alarms
+
+# TODO: Create Secrets Manager
+# - Secret for API keys (if using OpenAI)
+
+# TODO: Create security groups
+# - ALB security group
+# - Application security group
+# - Minimal required ports only
+
